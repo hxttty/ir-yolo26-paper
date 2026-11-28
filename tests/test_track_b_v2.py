@@ -1,6 +1,12 @@
 """Track B configuration, illumination geometry, loss scaling, and training-path regressions."""
 
+import csv
+import hashlib
+import io
+import json
 import sys
+import tempfile
+from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +17,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from configs.experiments import get_experiment_config
+from configs.experiments import PRESETS, get_experiment_config
+from src import bench_latency_dv as bench
 from src import modules
 from src.modules.kd_yolo26 import (
     NeckChannelAdapters,
@@ -53,6 +60,32 @@ class ConfigTests(unittest.TestCase):
         for name, digest in expected.items():
             with self.subTest(name=name):
                 self.assertEqual(_config_sha256(get_experiment_config(name)), digest)
+
+    def test_controlled_ablation_presets(self):
+        cases = {
+            "dv_kd_a_m1_s": ("dv_kd_track_a_s",
+                "DroneVehicle Track A Ablation: M1 (F-PKD) only (IR YOLO26s -> IR YOLO26n, +0.00ms)",
+                dict(kd_use_m2_cross_o2o=False, kd_use_m3_qg_head=False)),
+            "dv_kd_a_m12_s": ("dv_kd_track_a_s",
+                "DroneVehicle Track A Ablation: M1 (F-PKD) + M2 (CrossKD-O2O) (IR YOLO26s -> IR YOLO26n, +0.00ms)",
+                dict(kd_use_m3_qg_head=False)),
+            "dv_kd_track_b_v2_naive_s": ("dv_kd_track_b_v2_s",
+                "DroneVehicle Track B v2 Negative-Transfer Control (Ungated RGB+IR -> IR, matched v2 weights 0.35/0.50)",
+                dict(kd_use_night_circuit_breaker=False, kd_use_dual_advantage_gate=False)),
+        }
+        for name, (parent, notes, switches) in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(PRESETS[name], replace(PRESETS[parent], exp_name=name, notes=notes, **switches))
+                self.assertIsNot(PRESETS[name].extra_train_kwargs, PRESETS[parent].extra_train_kwargs)
+                cfg = get_experiment_config(name)
+                cfg.extra_train_kwargs.clear()
+                self.assertEqual(PRESETS[name].extra_train_kwargs, PRESETS[parent].extra_train_kwargs)
+
+        # Fingerprint of the sorted (preset name, full config digest) pairs before these additions.
+        manifest = "".join(f"{k} {_config_sha256(get_experiment_config(k))}\n"
+                           for k in sorted(PRESETS.keys() - cases.keys()))
+        self.assertEqual(hashlib.sha256(manifest.encode()).hexdigest(),
+                         "154ec67c835e220e728937e60059c60c10b89bebce49e81dcbed5519699097b6")
 
     def test_each_option_affects_digest(self):
         base = get_experiment_config("dv_kd_track_b_s")
@@ -388,6 +421,71 @@ class CriterionTests(unittest.TestCase):
         stats = self.mixed_batch_pass(cfg)
         self.assertGreater(stats["cm_feat"], 0)
         self.assertEqual(stats["cm_cls"], 0)
+
+
+class LatencyBenchmarkTests(unittest.TestCase):
+    def test_latency_stats(self):
+        stats = bench.latency_stats([40, 10, 30, 20])
+        expected = dict(mean_ms=25, std_ms=125**0.5, p50_ms=25, p95_ms=38.5,
+                        p99_ms=39.7, max_ms=40, fps=40)
+        for key, value in expected.items():
+            self.assertAlmostEqual(stats[key], value)
+        self.assertEqual(bench.latency_stats([5])["std_ms"], 0)
+        with self.assertRaises(ValueError):
+            bench.latency_stats([])
+
+    def test_sampling_density_and_repeatability(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "dronevehicle_ir/images/test"
+            labels = root / "dronevehicle_ir/labels/test"
+            images.mkdir(parents=True)
+            labels.mkdir(parents=True)
+            self.assertEqual(bench.sample_images(root), [])
+            for i in range(201):
+                # Break the correlation between filename order and object count.
+                stem = f"{(i * 41) % 201:03}"
+                (images / f"{stem}.jpg").touch()
+                (labels / f"{stem}.txt").write_text("0 .5 .5 .1 .1\n" * i)
+            paths = bench.sample_images(root)
+            self.assertEqual(len(set(paths)), 100)
+            self.assertEqual(paths, bench.sample_images(root))
+            counts = sorted(len((labels / (p.stem + ".txt")).read_text().splitlines()) for p in paths)
+            self.assertEqual(counts, [round(i * 200 / 99) for i in range(100)])
+
+    def test_prediction_loop(self):
+        model, sync = Mock(), Mock()
+        with patch.object(bench.time, "perf_counter_ns", side_effect=range(0, 221_000_000, 1_000_000)):
+            stats = bench.benchmark_predict(model, list(range(100)), (512, 640), "cuda:0", sync)
+        self.assertEqual(model.predict.call_count, 120)
+        self.assertEqual(sync.call_count, 240)
+        self.assertEqual([call.args[0] for call in model.predict.call_args_list[20:]], list(range(100)))
+        model.predict.assert_called_with(99, imgsz=(512, 640), device="cuda:0", batch=1, rect=False, verbose=False)
+        self.assertEqual(stats["mean_ms"], 1)
+
+    def test_checkpoint_search_and_empty_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive, work = Path(tmp) / "drive", Path(tmp) / "work"
+            for root, name in ((drive, "a"), (work, "b")):
+                path = root / "runs" / name / "weights/best.pt"
+                path.parent.mkdir(parents=True)
+                path.touch()
+            with redirect_stderr(io.StringIO()) as warnings:
+                self.assertEqual(list(bench.checkpoints(["a", "missing", "b"], drive, work)), [
+                    ("a", drive / "runs/a/weights/best.pt"), ("b", work / "runs/b/weights/best.pt")])
+            self.assertIn("skipping missing", warnings.getvalue())
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                bench.main(["--work-dir", str(work), "--models", "missing"])
+            report = work / "results/dv_latency_benchmark"
+            self.assertEqual(json.loads(report.with_suffix(".json").read_text()), [])
+            with report.with_suffix(".csv").open() as handle:
+                self.assertEqual(next(csv.reader(handle)), list(bench.FIELDS))
+
+    def test_e2e_lookup(self):
+        model = SimpleNamespace(model=SimpleNamespace(model=[SimpleNamespace(end2end=True)]))
+        self.assertFalse(bench.is_e2e_model("dv_sota_yolov8n", model))
+        self.assertTrue(bench.is_e2e_model("dv_kd_track_a_s", model))
+        self.assertTrue(bench.is_e2e_model("custom", model))
 
 
 if __name__ == "__main__":

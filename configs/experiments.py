@@ -2312,6 +2312,31 @@ for _size in ("s", "m"):
     )
 
 
+PRESETS["dv_kd_a_m1_s"] = replace(
+    PRESETS["dv_kd_track_a_s"],
+    exp_name="dv_kd_a_m1_s",
+    notes="DroneVehicle Track A Ablation: M1 (F-PKD) only (IR YOLO26s -> IR YOLO26n, +0.00ms)",
+    kd_use_m2_cross_o2o=False,
+    kd_use_m3_qg_head=False,
+    extra_train_kwargs=dict(PRESETS["dv_kd_track_a_s"].extra_train_kwargs),
+)
+PRESETS["dv_kd_a_m12_s"] = replace(
+    PRESETS["dv_kd_track_a_s"],
+    exp_name="dv_kd_a_m12_s",
+    notes="DroneVehicle Track A Ablation: M1 (F-PKD) + M2 (CrossKD-O2O) (IR YOLO26s -> IR YOLO26n, +0.00ms)",
+    kd_use_m3_qg_head=False,
+    extra_train_kwargs=dict(PRESETS["dv_kd_track_a_s"].extra_train_kwargs),
+)
+PRESETS["dv_kd_track_b_v2_naive_s"] = replace(
+    PRESETS["dv_kd_track_b_v2_s"],
+    exp_name="dv_kd_track_b_v2_naive_s",
+    notes="DroneVehicle Track B v2 Negative-Transfer Control (Ungated RGB+IR -> IR, matched v2 weights 0.35/0.50)",
+    kd_use_night_circuit_breaker=False,
+    kd_use_dual_advantage_gate=False,
+    extra_train_kwargs=dict(PRESETS["dv_kd_track_b_v2_s"].extra_train_kwargs),
+)
+
+
 def get_experiment_config(
     exp_name: str,
     *,
