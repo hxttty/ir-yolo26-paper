@@ -12,6 +12,11 @@ venv/
 .idea/
 *.swp
 
+# Manuscript drafts & internal lab logs (keep local only)
+manuscript-ipt/
+DEEP_RESEARCH_BRIEF_V3.md
+EXPERIMENT_LOG.md
+
 # ML Artifacts (keep large files in Google Drive, never commit to GitHub)
 *.pt
 *.pth
@@ -28,6 +33,7 @@ outputs/
 logs/
 *.csv
 !configs/*.csv
+!results/*.csv
 
 # Secrets / Environment
 .env
